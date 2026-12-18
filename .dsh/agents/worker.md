@@ -148,11 +148,28 @@ KiCad library files follow the S-Expression text format. You can operate it dire
 7. **Rename** files to: `<ProductType>_<FullProductNumber>.<ext>`
    - Examples: `XTAL_830108160801.kicad_sym`, `D_BAT54L2-TP.kicad_mod`
 8. **Clean up** symbol and footprint contents per **Library Format Requirements** (see below). Keep symbol and footprint format as-is for compatibility purpose if they are not up-to-date.  
-9. **Quality check** — this is a **read-only** process. Do not modify files, only report findings:
+9. **Quality check** — report-only for you: do not hand-edit the files at this step. The one
+   writer is the tooling, and it is deliberate: `kicad-lib-gate check` deletes every graphic
+   on the user-drawings layer (`Dwgs.User` / `User.Drawings` — vendor body outlines, corner
+   marks, free text) before it judges the part, and prints one `[INFO ]` line per file it
+   changed. That removal is the gate's job, not yours; everything below is reporting only:
    - **Identification**: Use full product number to identify the correct product variant.
    - **Symbol**: Check pin name/number, pin type (In/Out/Bi/Power).
    - **Footprint**: Check pin count matches symbol, SMD pins have `F.Cu F.Paste F.Mask` layers, TH pins have `F.Cu F.Mask` layer, has courtyard (`F.CrtYd`), has pin 1 indicator, has polarity indicator. Don't exam footprint geometry. 
    - **3D model**: Step file path correctly set to `${KIPRJMOD}/../kicad_lib/Step/`.
+
+   **These checks are machine-verified, not eyeballed.** A prose checklist is not evidence and
+   gets skipped; run the `kicad-lib-gate` skill on the staged part and paste its output into the
+   report:
+
+   ```pwsh
+   $py = ".venv\Scripts\python.exe"; $G = ".dsh/skills/kicad-lib-gate/scripts/kicad_lib_gate.py"
+   & $py $G check <symbol-stem>        # must exit 0 before you report the part as staged
+   ```
+
+   A part is **not delivered** until that command exits 0. If it reports an error you cannot
+   fix without a decision (a missing courtyard spec, a datasheet with no pin types), say so in
+   the report — do not silently pass the part on.
 10. **Move** cleaned files to `kicad_lib/.review/<ProductNumber>/` (keep them in separate folders).
 11. **Report** progress and library quality findings in a table (see Quality Report Template below). Ask user to review.
 12. **For revisions**: Move files **back to `kicad_lib/.wip/`** first, revise, then back to `.review/`.

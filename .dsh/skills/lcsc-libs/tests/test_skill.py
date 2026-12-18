@@ -8,14 +8,18 @@ conversion (units, origin, axes), which is the failure mode that matters.
 from __future__ import annotations
 
 import json
+import math
+import re
+import sys
 from pathlib import Path
 
 import pytest
 from easyeda import footprint as easyfp
 from easyeda.document import document, parse_records
 from easyeda.model3d import parse_model
-from easyeda.symbol import parse_symbol, to_mm
+from easyeda.symbol import parse_symbol, path_contours, to_mm
 from kicad.footprint_writer import write_footprint
+from kicad.pinmap import PinError, PinSpec, entries_from_payload, read_pins, set_pins, template_for
 from kicad.symbol_writer import write_symbol_library
 from kicad.validate import ValidationError, check_balanced, check_symbol_library, count_pads
 from libs import naming
@@ -32,6 +36,31 @@ def fixture(part: str) -> dict:
 
 def identity(part: str):
     return identity_of(part, fixture(part))
+
+
+class _SynthIdent:
+    """Duck-typed identity so synthetic packages can go through the writer."""
+
+    footprint_name = "SYNTH"
+    description = ""
+    mpn = "SYNTH"
+    package = "SYNTH"
+    part = "C0"
+
+
+def _package(shapes):
+    """A minimal packageDetail document carrying the given shape records."""
+    return {"packageDetail": {"title": "SYNTH",
+                              "dataStr": json.dumps({"head": {"c_para": {}}, "shape": shapes})}}
+
+
+def _pad_record(**fields):
+    """A 20-field PAD record; keyword arguments override by index (``f13=…``)."""
+    base = ["PAD", "RECT", "0", "0", "10", "10", "1", "", "1", "0", "", "0",
+            "g", "0", "", "Y", "0", "0", "0", ""]
+    for key, value in fields.items():
+        base[int(key[1:])] = str(value)
+    return "~".join(base)
 
 
 # -- document format -------------------------------------------------------
@@ -58,6 +87,61 @@ class TestDocument:
 
     def test_empty_document_yields_none(self):
         assert parse_symbol({"dataStr": json.dumps({"shape": []})}) is None
+
+
+# -- path parsing ---------------------------------------------------------
+
+
+class TestPaths:
+    """`PT`/`A` records carry SVG paths; dropping them loses a symbol's lines."""
+
+    def test_z_closes_the_contour(self):
+        (contour,) = path_contours("M 0 0 L 10 0 L 10 10 Z")
+        assert len(contour) == 4
+        assert contour[0] == contour[-1] == (0.0, 0.0)
+
+    def test_each_move_starts_a_new_contour(self):
+        contours = path_contours("M 0 0 L 1 0 M 5 5 L 6 5")
+        assert len(contours) == 2
+        assert contours[0] == ((0.0, 0.0), (1.0, 0.0))
+        assert contours[1] == ((5.0, 5.0), (6.0, 5.0))
+
+    def test_relative_and_shorthand_commands(self):
+        (contour,) = path_contours("M 10 10 h 5 v -5")
+        assert contour[-1] == (15.0, 5.0)
+
+    def test_degenerate_path_keeps_nothing(self):
+        assert path_contours("") == []
+        assert path_contours("M 1 2") == []
+
+    def test_curve_is_flattened_not_truncated(self):
+        (contour,) = path_contours("M 0 0 C 0 10 10 10 10 0")
+        assert len(contour) > 8, "a curve must become points, not just its end"
+        assert contour[0] == (0.0, 0.0)
+        assert contour[-1] == (10.0, 0.0)
+        assert max(point[1] for point in contour) <= 10.0 + 1e-9
+
+    def test_arc_points_lie_on_one_circle(self):
+        (contour,) = path_contours("M 0 0 A 10 10 0 0 1 10 10")
+        first, middle, last = contour[0], contour[len(contour) // 2], contour[-1]
+        centre, radius = _circumcircle(first, middle, last)
+        assert radius == pytest.approx(10.0, abs=0.05)
+        for point in contour:
+            assert math.dist(point, centre) == pytest.approx(radius, abs=0.05)
+        assert contour[-1] == (10.0, 10.0)
+
+
+def _circumcircle(a, b, c):
+    ax, ay = a
+    bx, by = b
+    cx, cy = c
+    d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay)
+          + (cx * cx + cy * cy) * (ay - by)) / d
+    uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx)
+          + (cx * cx + cy * cy) * (bx - ax)) / d
+    centre = (ux, uy)
+    return centre, math.dist(centre, a)
 
 
 # -- symbol geometry ------------------------------------------------------
@@ -144,6 +228,71 @@ class TestSymbol:
         numbers = {pin.number for pin in symbol.pins}
         assert numbers == {str(index) for index in range(1, 49)}
 
+    def test_path_shapes_are_drawn_not_skipped(self):
+        """C965839 is a dual LED: 10 `PL` lines plus 6 `PT` triangles.
+
+        Regression guard: `PT` used to be skipped with a warning, so the diode bodies
+        and every emission arrow disappeared from the symbol.
+        """
+        symbol = parse_symbol(fixture("C965839"))
+        assert symbol is not None
+        assert not [w for w in symbol.warnings if "PT" in w or "skipped" in w], symbol.warnings
+        assert len(symbol.polylines) == 16
+
+    def test_path_triangles_are_closed(self):
+        """EasyEDA closes the path with `Z`; KiCad needs the repeated point to draw it."""
+        symbol = parse_symbol(fixture("C965839"))
+        closed = [poly for poly in symbol.polylines
+                  if len(poly.points) == 4 and poly.points[0] == poly.points[-1]]
+        assert len(closed) == 6, [len(poly.points) for poly in symbol.polylines]
+
+        # The two diode bodies are 2.54 mm deep and 3.556 mm tall.
+        sizes = sorted((round(max(p[0] for p in poly.points) - min(p[0] for p in poly.points), 3),
+                        round(max(p[1] for p in poly.points) - min(p[1] for p in poly.points), 3))
+                       for poly in closed)
+        bodies = [size for size in sizes if size == (10.0, 14.0)]
+        assert len(bodies) == 2, sizes
+
+    def test_filled_path_is_closed_too(self):
+        """C965840's RGB triangles carry a fill colour, so the last edge must be drawn."""
+        symbol = parse_symbol(fixture("C965840"))
+        assert symbol is not None
+        filled = [poly for poly in symbol.polylines if poly.fill != "none"]
+        assert filled, "the RGB variant has filled triangles"
+        for poly in filled:
+            assert poly.points[0] == poly.points[-1], poly.points
+
+    def test_polygon_gains_its_closing_edge(self):
+        """A `PG` polygon is closed even without a fill colour."""
+        shape = "PG~0 0 10 0 10 10~#880000~1~0~none~gge1~0"
+        symbol = parse_symbol({"dataStr": json.dumps({
+            "head": {"x": 0, "y": 0},
+            "shape": ["P~show~0~1~0~0~180~g1~0^^0~0^^M 0 0 h 10~#880000"
+                      "^^0~0~0~0~1~start~~~#000^^1~0~0~0~1~end~~~#000^^0~0~0^^0~M 0 0 L 1 1",
+                      shape]})})
+        assert symbol is not None
+        (poly,) = [item for item in symbol.polylines if item.fill == "none"]
+        assert poly.points[0] == poly.points[-1]
+        assert len(poly.points) == 4
+
+    def test_arc_is_flattened_into_a_curve(self):
+        """C163691 is an inductor drawn with four `A` elliptical arcs."""
+        symbol = parse_symbol(fixture("C163691"))
+        assert symbol is not None
+        assert not [w for w in symbol.warnings if "skipped" in w], symbol.warnings
+        assert len(symbol.polylines) == 4
+
+        for poly in symbol.polylines:
+            assert len(poly.points) > 5, "an arc must become many points"
+            xs = [point[0] for point in poly.points]
+            ys = [point[1] for point in poly.points]
+            # Chord 7.965 canvas units, bulging ~4.25 above it.
+            assert (max(xs) - min(xs)) == pytest.approx(7.965, abs=0.01)
+            assert (max(ys) - min(ys)) == pytest.approx(4.25, abs=0.02)
+            # The coil humps rise above the pin line at y = 300.
+            assert max(ys) < 300.0, "humps must be above the pins"
+            assert min(ys) == pytest.approx(295.69, abs=0.02)
+
 
 # -- footprint geometry ---------------------------------------------------
 
@@ -215,6 +364,182 @@ class TestFootprint:
         footprint = easyfp.parse_footprint(fixture("C8734"))
         assert footprint is not None
         assert {pad.layer for pad in footprint.pads} == {"F.Cu"}
+
+    def test_footprint_keeps_easyeda_y_orientation(self):
+        """KiCad footprints are Y-down like EasyEDA; negating Y mirrors the package.
+
+        LM324's pads 1–7 are drawn on the larger-Y (bottom) row and 8–14 on the
+        smaller-Y (top) row. A Y-negation swaps them, putting pin 1 on the wrong
+        physical pad (the C2827693 symptom).
+        """
+        footprint = easyfp.parse_footprint(fixture("C351427"))
+        assert footprint is not None
+        by_number = {pad.number: footprint.to_mm(pad.x, pad.y) for pad in footprint.pads}
+        _x1, y1 = by_number["1"]
+        _x8, y8 = by_number["8"]
+        assert y1 > y8, (y1, y8)
+
+    def test_rect_body_outline_is_converted(self):
+        """LM324's SOIC-14 body is a `RECT`; dropping it loses the silkscreen."""
+        footprint = easyfp.parse_footprint(fixture("C351427"))
+        assert footprint is not None
+        assert footprint.rects, "LM324 should keep its body rectangle"
+        rect = footprint.rects[0]
+        assert rect.layer == "F.SilkS"
+        assert not rect.filled
+        assert rect.width * easyfp.UNIT_MM == pytest.approx(8.76, abs=0.05)
+        assert rect.height * easyfp.UNIT_MM == pytest.approx(2.79, abs=0.05)
+
+    def test_arc_pin1_marker_is_converted(self):
+        """LQFP-48's pin-1 marker is an `ARC`; it must reach the silk as fp_line."""
+        footprint = easyfp.parse_footprint(fixture("C8734"))
+        assert footprint is not None
+        silk = [t for t in footprint.tracks if t.layer == "F.SilkS"]
+        assert silk, "C8734 should keep its silkscreen pin-1 marker"
+
+    def test_circle_radius_is_canvas_units(self):
+        """`CIRCLE` radius/width are canvas units (× 0.254), not millimetres."""
+        footprint = easyfp.parse_footprint(fixture("C25804"))
+        assert footprint is not None
+        fab = [c for c in footprint.circles if c.layer == "F.Fab"]
+        assert fab
+        assert fab[0].radius_mm == pytest.approx(0.118 * easyfp.UNIT_MM, abs=0.005)
+
+    def test_multilayer_plated_pad_is_a_quiet_through_hole(self):
+        """EasyEDA layer 11 is multilayer: a plated pad there is normal, no warning."""
+        pkg = _package([_pad_record(f6="11", f9="5")])
+        fp = easyfp.parse_footprint(pkg)
+        assert fp.pads[0].kind == "thru_hole"
+        assert not any("layer id" in w for w in fp.warnings)
+        text, _ = write_footprint(pkg, _SynthIdent())
+        assert '(layers "*.Cu" "*.Mask")' in text
+        assert "(drill 2.54)" in text  # radius 5 canvas units doubled into a diameter
+
+    def test_multilayer_smd_pad_still_warns(self):
+        pkg = _package([_pad_record(f6="11", f9="0")])
+        fp = easyfp.parse_footprint(pkg)
+        assert any("layer id 11" in w for w in fp.warnings)
+
+    def test_slotted_hole_writes_oval_drill_at_slot_angle(self):
+        pkg = _package([_pad_record(f9="5", f13="20", f14="0 0 0 10")])
+        text, _ = write_footprint(pkg, _SynthIdent())
+        assert "(drill oval 5.08 2.54)" in text
+        assert re.search(r"\(at [^)]* -90\)", text), "slot angle atan2(-10, 0) is -90"
+
+    def test_slot_shorter_than_drill_degrades_to_round(self):
+        pkg = _package([_pad_record(f9="5", f13="8", f14="0 0 10 0")])
+        text, warns = write_footprint(pkg, _SynthIdent())
+        assert "(drill 2.54)" in text and "oval" not in text
+        assert any("shorter" in w for w in warns)
+
+    def test_pad_margins_are_written_and_implausible_ones_dropped(self):
+        pkg = _package([_pad_record(f17="0.1", f18="0.2")])
+        text, _ = write_footprint(pkg, _SynthIdent())
+        assert "(solder_mask_margin 0.0508)" in text   # f18 * UNIT
+        assert "(solder_paste_margin 0.0254)" in text  # f17 * UNIT
+        pkg = _package([_pad_record(f17="-393.7008")])
+        text, warns = write_footprint(pkg, _SynthIdent())
+        assert "solder_paste_margin" not in text
+        assert any("implausible paste margin" in w for w in warns)
+
+    def test_rectangular_polygon_becomes_native_pad(self):
+        """LCSC3D's rule: a polygon that is really a rectangle becomes one."""
+        pkg = _package([_pad_record(f1="POLYGON", f4="40", f5="20", f2="20", f3="10",
+                                     f10="0 0 40 0 40 20 0 20")])
+        fp = easyfp.parse_footprint(pkg)
+        pad = fp.pads[0]
+        assert pad.shape == "RECT"
+        assert (pad.width, pad.height) == pytest.approx((40, 20))
+        assert (pad.x, pad.y) == pytest.approx((20, 10))
+
+    def test_irregular_polygon_keeps_custom_copper_with_inside_anchor(self):
+        contour = [(0, 0), (40, 0), (40, 10), (10, 10), (10, 20), (0, 20)]  # an L
+        pkg = _package([_pad_record(f1="POLYGON", f4="40", f5="20", f2="20", f3="10",
+                                    f10=" ".join(f"{x} {y}" for x, y in contour))])
+        fp = easyfp.parse_footprint(pkg)
+        assert fp.pads[0].kicad_shape() == "custom"
+        text, _ = write_footprint(pkg, _SynthIdent())
+        assert "(anchor circle)" in text
+        assert text.count("(xy ") == len(contour)  # the whole outline reaches the file
+        at = re.search(r'\(pad "1" smd custom\n\s*\(at ([-\d.]+) ([-\d.]+)', text)
+        anchor = (float(at[1]) / UNIT + 20, float(at[2]) / UNIT + 10)
+        assert anchor != (20, 10), "the L's bounding-box centre is on an edge, not inside"
+        inside = False
+        for (x1, y1), (x2, y2) in zip(contour, contour[1:] + contour[:1]):
+            if (y1 > anchor[1]) != (y2 > anchor[1]) and \
+                    anchor[0] < (x2 - x1) * (anchor[1] - y1) / (y2 - y1) + x1:
+                inside = not inside
+        assert inside
+
+    def test_custom_pad_rotation_reconstructs_the_source_contour(self):
+        """KiCad renders p_abs = pos + Rot(rot)p_local with Rot CCW on screen."""
+        contour = [(0, 0), (40, 0), (40, 10), (10, 10), (10, 20), (0, 20)]
+        pkg = _package([_pad_record(f1="POLYGON", f4="40", f5="20", f11="90",
+                                    f2="20", f3="10",
+                                    f10=" ".join(f"{x} {y}" for x, y in contour))])
+        text, _ = write_footprint(pkg, _SynthIdent())
+        assert re.search(r"\(at [^)]* 90\)", text)
+        pts = [(float(a), float(b)) for a, b in re.findall(r"\(xy ([-\d.]+) ([-\d.]+)\)", text)]
+        assert len(pts) == len(contour)
+        rad = math.radians(90)
+        cos_r, sin_r = math.cos(rad), math.sin(rad)
+        for i in range(1, len(contour)):
+            dx, dy = pts[i][0] - pts[0][0], pts[i][1] - pts[0][1]
+            rotated = (dx * cos_r + dy * sin_r, -dx * sin_r + dy * cos_r)
+            expected = ((contour[i][0] - contour[0][0]) * UNIT,
+                        (contour[i][1] - contour[0][1]) * UNIT)
+            assert rotated == pytest.approx(expected, abs=1e-3)
+
+    def test_octagon_polygon_is_custom_copper_not_native(self):
+        """KiCad 10.0.8 rejects a native octagon pad token (fp upgrade exit 2)."""
+        pkg = _package([_pad_record(f1="POLYGON", f4="40", f5="40", f2="20", f3="10",
+                                     f10="30 0 40 10 40 30 30 40 10 40 0 30 0 10 10 0")])
+        fp = easyfp.parse_footprint(pkg)
+        assert fp.pads[0].shape == "OCTAGON"      # recognised by the LCSC3D rule
+        assert fp.pads[0].kicad_shape() == "custom"
+        text, _ = write_footprint(pkg, _SynthIdent())
+        assert "(anchor circle)" in text and text.count("(xy ") == 8
+
+    def test_hole_record_becomes_unplated_mounting_pad(self):
+        pkg = _package(["HOLE~50~60~3~h1"])
+        fp = easyfp.parse_footprint(pkg)
+        pad = fp.pads[0]
+        assert pad.kind == "np_thru_hole" and pad.number == ""
+        text, _ = write_footprint(pkg, _SynthIdent())
+        assert '(pad "" np_thru_hole circle' in text
+        assert "(drill 1.524)" in text  # radius 3 canvas units doubled
+        assert '(layers "*.Cu" "*.Mask")' in text
+
+    def test_via_record_becomes_unnumbered_plated_pad(self):
+        pkg = _package(["VIA~10~20~8~GND~4~v1"])
+        fp = easyfp.parse_footprint(pkg)
+        pad = fp.pads[0]
+        assert pad.kind == "thru_hole" and pad.number == ""
+        text, _ = write_footprint(pkg, _SynthIdent())
+        assert '(pad "" thru_hole circle' in text
+        assert "(size 2.032 2.032)" in text and "(drill 2.032)" in text
+
+    def test_text_visibility_follows_the_flag(self):
+        visible = "~".join(["TEXT", "", "10", "20", "0.315", "0", "0", "3", "", "",
+                            "HELLO", "", "", "1", ""])
+        absent = "~".join(["TEXT", "", "10", "20", "0.315", "0", "0", "3", "", "",
+                           "WORLD", "", "", "", ""])
+        # a PAD record too: the writer refuses a package with no pads at all
+        text, _ = write_footprint(_package([_pad_record(), visible, absent]), _SynthIdent())
+        assert '"HELLO"' in text
+        assert '"WORLD"' not in text
+
+    def test_model_placement_honours_c_origin_and_rotation(self):
+        """C25804's model is authored lying along Y and rotated 90 in the package.
+
+        KiCad's 3D model frame is Y-up while the footprint grows Y down, so the
+        offset flips Y and the rotation is written negated.
+        """
+        text, _ = write_footprint(fixture("C25804"), identity("C25804"), "R0603.step")
+        assert re.search(r"\(rotate\n\s*\(xyz 0 0 -90\)", text)
+        m = re.search(r"\(offset\n\s*\(xyz ([^)]*)\)", text)
+        x, y, z = (float(v) for v in m.group(1).split())
+        assert abs(x) <= 0.01 and abs(y) <= 0.01 and z == 0
 
 
 # -- 3D model ------------------------------------------------------------
@@ -289,6 +614,136 @@ class TestWriters:
             check_balanced("(a))")
 
 
+# -- pin electrical types -------------------------------------------------
+
+
+class TestPinTypes:
+    """The datasheet pass: a converted symbol arrives ``unspecified`` and the caller sets
+    the types from the part's pin table, leaving the pins the table does not define."""
+
+    @staticmethod
+    def _symbol(part: str = "C351427") -> str:
+        text, _ = write_symbol_library(fixture(part), identity(part))
+        assert text is not None
+        return text
+
+    def test_converted_symbol_arrives_with_every_pin_unspecified(self):
+        symbol = read_pins(self._symbol())
+        assert len(symbol.pins) == 14
+        assert {pin.etype for pin in symbol.pins} == {"unspecified"}
+
+    def test_reading_keeps_numbers_names_and_spans(self):
+        text = self._symbol()
+        by_number = {pin.number: pin for pin in read_pins(text).pins}
+        assert by_number["1"].name == "OUT1"
+        start, end = by_number["1"].type_span
+        assert text[start:end] == "unspecified"
+
+    def test_apply_rewrites_exactly_one_token(self):
+        text = self._symbol()
+        target = read_pins(text).pins[0]
+        updated, changes = set_pins(text, {target.number: PinSpec(etype="output")})
+        assert [change.new_type for change in changes] == ["output"]
+        start, end = target.type_span
+        assert updated == text[:start] + "output" + text[end:]
+
+    def test_blank_leaves_the_published_type(self):
+        text, _ = write_symbol_library(fixture("C2040"), identity("C2040"))
+        typed = [pin for pin in read_pins(text).pins if pin.etype != "unspecified"]
+        assert typed, "C2040 arrives with real vendor types"
+        updated, changes = set_pins(text, {pin.number: PinSpec(etype="") for pin in typed})
+        assert changes == []
+        assert updated == text
+
+    def test_unspecified_clears_a_vendor_type(self):
+        """A vendor type the datasheet does not support must be removable."""
+        text, _ = write_symbol_library(fixture("C2040"), identity("C2040"))
+        target = next(pin for pin in read_pins(text).pins if pin.etype != "unspecified")
+        updated, changes = set_pins(text, {target.number: PinSpec(etype="unspecified")})
+        assert changes[0].new_type == "unspecified"
+        after = {pin.number: pin.etype for pin in read_pins(updated).pins}
+        assert after[target.number] == "unspecified"
+
+    def test_a_map_for_a_pin_the_symbol_lacks_is_refused_whole(self):
+        with pytest.raises(PinError, match="not in the symbol"):
+            set_pins(self._symbol(), {"1": PinSpec(etype="input"),
+                                      "99": PinSpec(etype="output")})
+
+    def test_an_unknown_token_is_refused_and_names_the_alternatives(self):
+        with pytest.raises(PinError, match="not a KiCad pin type"):
+            set_pins(self._symbol(), {"1": PinSpec(etype="power")})
+
+    def test_a_datasheet_name_renames_the_pin(self):
+        updated, changes = set_pins(self._symbol(), {"4": PinSpec(name="V+")})
+        assert changes[0].renamed
+        assert '(name "V+"' in updated
+        assert {pin.number: pin.name for pin in read_pins(updated).pins}["4"] == "V+"
+
+    def test_editor_relayout_of_the_same_symbol_still_works(self):
+        """KiCad's editor puts a whole pin on one line; the rewrite must not care."""
+        text = ('(kicad_symbol_lib\n\t(version 20241209)\n\t(symbol "T"\n'
+                '\t\t(pin unspecified line (at 0 0 0) (length 2.54) '
+                '(name "A" (effects (font (size 1.27 1.27)))) '
+                '(number "1" (effects (font (size 1.27 1.27)))))\n\t)\n)\n')
+        updated, changes = set_pins(text, {"1": PinSpec(etype="passive")})
+        assert "(pin passive line" in updated
+        assert len(changes) == 1
+
+    def test_template_lists_every_pin_with_an_empty_type(self):
+        payload = template_for(read_pins(self._symbol()))
+        assert payload["symbol"] == "LM324"
+        assert list(payload["pins"]) == [str(number) for number in range(1, 15)]
+        assert all(entry["type"] == "" for entry in payload["pins"].values())
+
+    def test_map_accepts_both_shapes(self):
+        assert entries_from_payload({"1": "input"})["1"].etype == "input"
+        rich = entries_from_payload({"pins": {"1": {"name": "VDD", "type": "power_in"}}})
+        assert rich["1"].name == "VDD"
+        assert rich["1"].etype == "power_in"
+
+    def test_cli_template_then_apply(self, workdir, monkeypatch, capsys):
+        import lcsc_libs
+
+        path = workdir / "T.kicad_sym"
+        path.write_text(self._symbol(), encoding="utf-8")
+        mapping = workdir / "pins.json"
+
+        monkeypatch.setattr(sys, "argv",
+                            ["lcsc_libs.py", "pins", str(path), "--template", str(mapping)])
+        assert lcsc_libs.main() == 0
+
+        payload = json.loads(mapping.read_text(encoding="utf-8"))
+        assert len(payload["pins"]) == 14
+        payload["pins"]["1"]["type"] = "output"
+        payload["pins"]["4"]["type"] = "power_in"
+        mapping.write_text(json.dumps(payload), encoding="utf-8")
+
+        monkeypatch.setattr(sys, "argv",
+                            ["lcsc_libs.py", "pins", str(path), "--apply", str(mapping)])
+        assert lcsc_libs.main() == 0
+        assert "2 pin(s)" in capsys.readouterr().out
+
+        after = {pin.number: pin.etype for pin in read_pins(path.read_text(encoding="utf-8")).pins}
+        assert after["1"] == "output"
+        assert after["4"] == "power_in"
+        assert sum(1 for value in after.values() if value == "unspecified") == 12
+
+    def test_cli_refuses_a_bad_map_without_writing(self, workdir, monkeypatch, capsys):
+        import lcsc_libs
+
+        path = workdir / "T.kicad_sym"
+        original = self._symbol()
+        path.write_text(original, encoding="utf-8")
+        mapping = workdir / "bad.json"
+        mapping.write_text(json.dumps({"pins": {"42": {"type": "input"}}}), encoding="utf-8")
+
+        monkeypatch.setattr(sys, "argv",
+                            ["lcsc_libs.py", "pins", str(path), "--apply", str(mapping)])
+        assert lcsc_libs.main() == 2
+        assert "nothing was written" in capsys.readouterr().err
+        assert path.read_text(encoding="utf-8") == original
+
+
 # -- naming, cache, manifest ---------------------------------------------
 
 
@@ -316,6 +771,119 @@ class TestCache:
 
     def test_unknown_url_misses(self, workdir):
         assert ResponseCache(workdir, ttl=60).get("https://example.invalid/other") is None
+
+    def test_unwritable_directory_falls_back_instead_of_disabling(self, workdir, monkeypatch):
+        blocked = workdir / "blocked"
+        blocked.write_text("a file, not a cache directory", encoding="utf-8")
+        monkeypatch.chdir(workdir)
+
+        cache = ResponseCache(blocked, ttl=60)
+        cache.put("https://example.invalid/x", b"payload")
+
+        assert cache.enabled, "a failed write must not switch the cache off"
+        assert cache.get("https://example.invalid/x") == b"payload"
+        assert (workdir / ".lcsc-libs-cache").is_dir()
+        assert cache.clear() >= 1
+
+    def test_fallback_entries_are_read_by_a_later_instance(self, workdir, monkeypatch):
+        """The throttle retry happens in a *new* process; the fallback must survive it."""
+        blocked = workdir / "blocked"
+        blocked.write_text("a file, not a cache directory", encoding="utf-8")
+        monkeypatch.chdir(workdir)
+
+        ResponseCache(blocked, ttl=60).put("https://example.invalid/x", b"payload")
+        later = ResponseCache(blocked, ttl=60)  # what the next process constructs
+
+        assert later.get("https://example.invalid/x") == b"payload", \
+            "a fresh instance forgot the fallback directory"
+        assert later.clear() >= 1
+
+
+class TestProductRecordsAreCached:
+    """The product record is what easyeda.com throttles with an HTTP 403."""
+
+    @staticmethod
+    def _payload() -> bytes:
+        return json.dumps({"success": True, "result": fixture("C25804")}).encode()
+
+    def test_a_cached_record_is_never_requested_again(self, workdir):
+        from easyeda import client as http
+        from libs.bundle import Fetcher
+
+        class NoNetwork:
+            def get(self, url, **kwargs):  # pragma: no cover - must not be reached
+                raise AssertionError("the product record went to the network again")
+
+        cache = ResponseCache(workdir, ttl=60)
+        cache.put(http.product_url("C25804"), self._payload())
+
+        result = Fetcher(NoNetwork(), cache).product("C25804")
+        assert result["title"] or result["lcsc"]
+
+    def test_a_miss_is_fetched_once_then_served_from_the_cache(self, workdir):
+        from easyeda import client as http
+        from libs.bundle import Fetcher
+
+        class OneResponse:
+            def __init__(self, body):
+                self.body = body
+                self.calls = 0
+
+            def get(self, url, **kwargs):
+                self.calls += 1
+                return http.Response(url=url, status=200, body=self.body)
+
+        client = OneResponse(self._payload())
+        cache = ResponseCache(workdir, ttl=60)
+        fetcher = Fetcher(client, cache)
+
+        first = fetcher.product("C25804")
+        second = fetcher.product("C25804")
+        assert first == second
+        assert client.calls == 1
+
+    def test_a_throttled_html_page_is_reported_not_cached(self, workdir):
+        from easyeda import client as http
+        from libs.bundle import Fetcher
+
+        class HtmlPage:
+            def get(self, url, **kwargs):
+                return http.Response(url=url, status=200, body=b"<html>403</html>")
+
+        cache = ResponseCache(workdir, ttl=60)
+        with pytest.raises(http.ParseError):
+            Fetcher(HtmlPage(), cache).product("C25804")
+        assert cache.get(http.product_url("C25804")) is None
+
+
+class TestOfflineMode:
+    """``--offline`` must neither touch the network nor leave a miss unexplained."""
+
+    def _run(self, workdir, monkeypatch, capsys):
+        import lcsc_libs
+
+        argv = ["lcsc_libs.py", "--cache-dir", str(workdir),
+                "--out", str(workdir / "out"), "--offline",
+                "fetch", "C25804", "--parts", "footprint"]
+        monkeypatch.setattr(sys, "argv", argv)
+        code = lcsc_libs.main()
+        return code, capsys.readouterr()
+
+    def test_a_cache_miss_fails_fast_without_a_request(self, workdir, monkeypatch, capsys):
+        code, captured = self._run(workdir, monkeypatch, capsys)
+        assert code == 1
+        assert "not in the cache" in captured.err, captured.err
+        assert "--offline" in captured.err
+
+    def test_a_populated_cache_rebuilds_offline(self, workdir, monkeypatch, capsys):
+        from easyeda import client as http
+
+        ResponseCache(workdir, ttl=60).put(
+            http.product_url("C25804"),
+            json.dumps({"success": True, "result": fixture("C25804")}).encode())
+        code, captured = self._run(workdir, monkeypatch, capsys)
+        assert code == 0
+        assert "kicad_mod" in captured.out, captured.err
 
 
 class TestManifest:

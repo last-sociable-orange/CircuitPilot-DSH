@@ -1,4 +1,4 @@
-﻿"""Render a `PageModel` to `.kicad_sch` text.
+"""Render a `PageModel` to `.kicad_sch` text.
 
 Node order is the corpus order (Â§3 of `format-notes.md`): header, `lib_symbols`, all
 symbols, then global labels, then wires, then `sheet_instances`. Labels before wires is
@@ -14,6 +14,7 @@ from __future__ import annotations
 from .. import layout
 from ..ids import UuidSource
 from ..model import PageModel
+from ..parameters import visible_parameter_fields
 from ..schema import PropertyTable
 from ..symbols import LibSymbol, database_entry, page_lib_symbols
 from . import templates as T
@@ -28,10 +29,19 @@ def render_fields(part, cell, uuids: UuidSource) -> str:
 
     A placed part carries the five standard fields and the database columns only — measured
     on a page KiCad re-saved: the cache entry for U3 has 91 properties, its instance 83.
-    Only Reference and Value are visible (user rule, 2026-11-26), and everything the planner
-    did not place sits at the anchor, which is already on the 50 mil grid.
+    Reference, Value and the parameter values selected by
+    `parameters.visible_parameter_fields()` are visible; everything else is hidden.  All
+    instance text defaults to left justification.  Fields the planner did not place sit at
+    the anchor, which is already on the 50 mil grid.
     """
     x, y = cell.anchor
+    shown = visible_parameter_fields(part)
+    positions = {
+        "Reference": cell.field_slots.get("Reference", (x, y)),
+        "Value": cell.field_slots.get("Value", (x, y)),
+    }
+    for name in shown:
+        positions[name] = cell.field_slots.get(name, (x, y))
     table = PropertyTable.build(
         part=part,
         standard_values={
@@ -45,10 +55,9 @@ def render_fields(part, cell, uuids: UuidSource) -> str:
         use_library_positions=False,
         default_at=(x, y),
         include_derived=False,
-        field_positions={
-            "Reference": cell.field_slots.get("Reference", (x, y)),
-            "Value": cell.field_slots.get("Value", (x, y)),
-        },
+        field_positions=positions,
+        show_parameters=True,
+        default_justify="left",
     )
     table.validate(part, require_grid=True, include_derived=False)
     return table.render(2) + "\n"

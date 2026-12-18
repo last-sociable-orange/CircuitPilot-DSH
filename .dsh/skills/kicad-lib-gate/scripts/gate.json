@@ -1,0 +1,31 @@
+{
+  "_comment": "Severity policy for kicad_lib_gate.py. error = fails the gate (exit 1); warn = reported only; off = ignored.",
+  "severity": {
+    "FP_FAB_REF_TEXT": "error",
+    "FP_FAB_POLY": "error",
+    "FP_DWGS_GRAPHICS": "warn",
+    "FP_REF_SILKS": "warn",
+    "FP_VALUE_HIDDEN": "warn",
+    "FP_VALUE_MISMATCH": "warn",
+    "FP_PROP_BLANK": "warn",
+    "FP_COURTYARD": "warn",
+    "FP_PAD_LAYERS": "error",
+    "FP_MODEL_PATH": "warn",
+    "FP_MODEL_MISSING": "warn",
+    "FP_PADS_VS_PINS": "error",
+    "SYM_NAME_MISMATCH": "error",
+    "SYM_ONE_PER_FILE": "error",
+    "SYM_EXTRA_FIELD": "warn",
+    "SYM_FOOTPRINT_FIELD": "warn",
+    "SYM_DATASHEET_FIELD": "warn",
+    "SYM_DESC_FIELD": "warn",
+    "SYM_VALUE_EMPTY": "error",
+    "SYM_PIN_UNSPECIFIED": "warn",
+    "NAME_PREFIX": "warn",
+    "MANIFEST_ENTRY": "error",
+    "MANIFEST_LIB_ID": "error",
+    "MANIFEST_PINS": "error",
+    "DB_ROW": "warn",
+    "PARSE_ERROR": "error"
+  }
+}

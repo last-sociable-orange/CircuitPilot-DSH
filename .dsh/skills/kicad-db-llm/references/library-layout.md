@@ -26,8 +26,8 @@ Every path, nickname and suffix is configurable in `kicad_db.json`:
 
 ```json
 {
-  "libs_root": "C:/path/to/kicad_lib",
-  "database": "C:/path/to/kicad_lib/components.db",
+  "libs_root": "kicad_lib",
+  "database": "",
   "symbols": {
     "standard": { "nickname": "Standard", "file": "Symbol/Standard/Standard.kicad_sym" },
     "parts":    { "nickname": "Symbol",   "folder": "Symbol/Symbol", "suffix": ".kicad_sym" }
@@ -43,6 +43,12 @@ Every path, nickname and suffix is configurable in `kicad_db.json`:
   "language": "en_US"
 }
 ```
+
+`libs_root` is **project-relative**, resolved against the project root (the folder holding
+`kicad_lib`), never against the working directory; an absolute value in the file is refused
+at load time. The same rule applies to `database` when it is set — leave both empty and the
+skill walks up from its own folder to find the tree. See the `libs_root` section of
+`SKILL.md` for the reasoning.
 
 ## Nickname conventions
 
@@ -73,6 +79,37 @@ Either way the **declared** symbol name inside the file must equal the name in t
 row; KiCad looks symbols up by the name inside, not by the file name. `verify` and
 the mapping gate both enforce that, which is why staging renames the symbol and the
 file together.
+
+## The row follows the file, not the MPN
+
+`<TYPE>_<MPN>` above is the *default*, not a promise. A staged file is named after the
+datasheet's **full product number**, and the storefront's MPN can be the abbreviated
+ordering code; the type prefix is not fixed per library; a footprint may carry a
+package suffix. All of these exist in this workspace:
+
+| Row MPN | Symbol file | Footprint file |
+|---|---|---|
+| `GH1.25mm-3P-WT` | `CON_GH1.25mm-3P-WT.kicad_sym` | `CON_GH1.25mm-3P-WT.kicad_mod` |
+| `TPP053010-S56R` | `IC_TPP053010-S56R.kicad_sym` | `SW_TPP053010-S56R.kicad_mod` |
+| `LSF0102DCUR` | `IC_LSF0102DCUR.kicad_sym` | `IC_LSF0102DCUR_VSSOP-8.kicad_mod` |
+
+So the reference is resolved **from the folder**, and the symbol and footprint are
+decided separately — one shared name cannot name both:
+
+- `plan` / `add` build `<TYPE>_<MPN>` first and then ask the folder. A stem that
+  carries the part number (`IC_<MPN>`, `SW_<MPN>`, `IC_<MPN>_<package>`) is adopted
+  and the row names it; two candidates produce a `WARNING:` that names both, and
+  nothing is guessed.
+- `verify` reads every row back and checks both properties per column: the reference
+  resolves to a file, **and** that file's stem carries the row's part number. A
+  reference that resolves to another part's file is a problem, not a pass.
+- `repair` rewrites only `KicadSymbolLibrary` / `KicadFootprintLibrary` to that file.
+  It never touches `Value`, price or parameters and never renames a file.
+
+The matching rule (`libraries.stem_names_part`) is "the sanitised part number appears
+in the stem, bounded by name separators (`_ - . #`)". It is deliberately strict: a
+needle shorter than four characters never matches, and `MPZ1608S601ATA00` does not
+match `FB_MPZ1608S601AT000` — those are different parts.
 
 ## What the skill will not do
 
@@ -117,7 +154,9 @@ library entirely.
 - copies the STEP file as `<NAME>.stp`.
 
 Existing files are **skipped, not replaced** — a staged file may have been reviewed
-and hand-cleaned.
+and hand-cleaned. Staging also takes the row's stems when they differ from the
+constructed name (`stage(…, symbol_name=…, footprint_name=…)`), so an existing
+`SW_…` footprint is not duplicated as `IC_…` beside it.
 
 ## 3D models
 

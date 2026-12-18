@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import collections
 import json
+import re
 from pathlib import Path
 
 from easyeda import footprint as easyfp
@@ -73,6 +74,35 @@ def run_selftest(fixtures: Path) -> int:
         raise SelftestFailure("symbol library must end its symbol with (embedded_fonts no)")
     checks += 4
 
+    # -- path and arc drawing ops ------------------------------------------
+    # `PT` (path) and `A` (arc) records are drawn geometry. Skipping them is how a
+    # symbol loses its lines: C965839 lost both diode bodies and every arrow.
+    led = _fixture(fixtures, "C965839")
+    led_symbol = parse_symbol(led)
+    if led_symbol is None:
+        raise SelftestFailure("C965839 should have a symbol")
+    if [warning for warning in led_symbol.warnings if "skipped" in warning]:
+        raise SelftestFailure(f"C965839 lost drawing ops: {led_symbol.warnings}")
+    if len(led_symbol.polylines) != 16:
+        raise SelftestFailure(
+            f"C965839 should draw 16 polylines, got {len(led_symbol.polylines)}")
+    closed = [poly for poly in led_symbol.polylines
+              if len(poly.points) == 4 and poly.points[0] == poly.points[-1]]
+    if len(closed) != 6:
+        raise SelftestFailure(f"C965839 should have 6 closed triangles, got {len(closed)}")
+    checks += 3
+
+    arc_symbol = parse_symbol(_fixture(fixtures, "C163691"))
+    if arc_symbol is None or len(arc_symbol.polylines) != 4:
+        raise SelftestFailure("C163691 should draw four arc humps")
+    for poly in arc_symbol.polylines:
+        xs = [point[0] for point in poly.points]
+        if len(poly.points) < 5:
+            raise SelftestFailure("C163691 arcs must be flattened, not truncated")
+        if abs((max(xs) - min(xs)) - 7.965) > TOLERANCE:
+            raise SelftestFailure("C163691 arc chord width is wrong")
+    checks += 2
+
     # -- footprint conversion ---------------------------------------------
     footprint = easyfp.parse_footprint(result)
     if footprint is None or len(footprint.pads) != 2:
@@ -100,7 +130,18 @@ def run_selftest(fixtures: Path) -> int:
         raise SelftestFailure("footprint must carry the KiCad 10 version stamp")
     if "(model " not in fp_text:
         raise SelftestFailure("footprint should reference the model when one is given")
-    checks += 4
+    # The model is authored lying along Y and carries c_rotation 0,0,90; KiCad's
+    # 3D frame is Y-up, so the written rotation is negated (measured against
+    # kicad-cli's own STEP export) and the offset sits back on the package.
+    if not re.search(r"\(rotate\n\s*\(xyz 0 0 -90\)", fp_text):
+        raise SelftestFailure("C25804 model must carry its c_rotation negated: (0 0 -90)")
+    offset_match = re.search(r"\(offset\n\s*\(xyz ([^)]*)\)", fp_text)
+    if not offset_match:
+        raise SelftestFailure("C25804 model block must carry its offset")
+    mx, my, mz = (float(v) for v in offset_match.group(1).split())
+    if abs(mx) > 0.01 or abs(my) > 0.01 or abs(mz) > 0.001:
+        raise SelftestFailure(f"C25804 model offset left the package: {mx} {my} {mz}")
+    checks += 7
 
     # -- a fine-pitch package ---------------------------------------------
     lqfp = _fixture(fixtures, "C8734")

@@ -1,19 +1,19 @@
 # dsh-circuitpilot
 
 A DSH profile bundle that declares the **CircuitPilot** agent preset: a hardware project
-lead plus three named sub-agents (`worker`, `designer`, `reviewer`). It is the DSH port of
+lead plus four named sub-agents (`worker`, `designer`, `reviewer`, `cad`). It is the DSH port of
 the Pi setup that lived entirely under a project's `.pi/` folder.
 
 The bundle itself contains **no project paths**. Everything project-specific is found through
 DSH's own project conventions, so one installed bundle serves every hardware project.
 
-Requires DSH `0.2.2` or newer (built and verified against `0.2.2-rc.3`).
+Requires DSH `0.2.2` or newer (validated against `0.3.0-rc.3`).
 
 ## The preset
 
 The bundle declares exactly **one** preset, `circuitpilot` (Loader row `preset-circuitpilot`): the
-persona row, the `role-persona` row, the AGENTS.md loader, the toolset, and four `tool-subagent`
-rows. There is no preset per sub-agent.
+`role-persona` row, the AGENTS.md loader, the toolset, and five `tool-subagent` rows (one generic
+plus four named). There is no preset per sub-agent.
 
 ### Sub-agent prompts come from Markdown
 
@@ -38,6 +38,7 @@ The lead therefore picks the role by naming the child:
 | `subagent_worker` | `worker` | `.dsh/agents/worker.md` |
 | `subagent_designer` | `designer` | `.dsh/agents/designer.md` |
 | `subagent_reviewer` | `reviewer` | `.dsh/agents/reviewer.md` |
+| `subagent_cad` | `cad` | `.dsh/agents/cad.md` |
 
 Role text lives only in those Markdown files: adding a role is a file plus a row in the lead's table.
 The role file is inserted verbatim (prompt interpolation scans the section text only), so a role file
@@ -65,22 +66,26 @@ for a new tool, one more `tool-subagent` row. Nothing in the composition defines
 
 ### schwrite — netlist to schematic page
 
-`dsh/skills/schwrite/` turns a designer netlist JSON into a KiCad 10 page and proves it with
-KiCad's own read-back and ERC. The folder is self-contained: `python run.py build|verify|erc`
+`.dsh/skills/schwrite/` turns a designer netlist JSON into a KiCad 10 page and proves it with
+KiCad's own read-back and ERC. The folder is self-contained: `python .dsh/skills/schwrite/run.py build|verify|erc`
 works with any Python 3.10+ and no packages at all. `verify` and `erc` need `kicad-cli` from a
 KiCad 8+ install.
 
-The code is developed in `schwrite/` (package, 120 tests, docs) and frozen into the skill by
-`python schwrite/tools/sync_skill.py`; `--check` fails when the copy drifts, and the test suite
-runs that check. Never edit `dsh/skills/schwrite/src/` by hand.
+The skill is the runnable copy (`run.py` + `src/`). Never hand-edit a generated
+`Design/*.kicad_sch`; fix the netlist/database or the generator instead.
 
 ### Where skills live
 
-Global skills live in `~/.dsh/skills/` , project based skills live in `<project>/.dsh/skills/`
+Global skills live in `~/.dsh/skills/`; project skills live in `<project>/.dsh/skills/`.
+
+Project skills in this repository: `kicad-db-llm`, `kicad-lib-gate`, `kicad-sch-analyzer`,
+`kicad-schematics-review`, `lcsc-libs`, `lcsc-parts`, and `schwrite`. In particular,
+`kicad-db-llm` fills the component database from a BOM, and `kicad-lib-gate` is the
+machine-checked library conformance gate required before a staged part is accepted.
 
 ## Change a model or thinking level
 
-Each named child has its own `agentOptions` block in [`cordis.patch.yml`](cordis.patch.yml):
+Each named child has its own `agentOptions` block in [`cordis.patch.yml`](circuitpilot/cordis.patch.yml):
 
 ```yaml
 agentOptions:
@@ -114,21 +119,20 @@ The previous revision of this bundle targeted a pre-0.2.1 DSH and could not run 
 | persona suffix `Your working directory is {{cwd}}.` | dropped: `dsh-persona` interpolates `{{…}}` strictly and only `provider`/`model` are registered, so `{{cwd}}` aborted prompt assembly on every turn |
 
 Check a patch against the running DSH before shipping it: every row must resolve to an installed
-package and every config key must exist in that package's `Config` schema. [`tools/validate-patch.mjs`](tools/validate-patch.mjs)
-does both checks and exits non-zero on the first mismatch:
-
-```powershell
-$env:ELECTRON_RUN_AS_NODE = '1'
-& $env:DSH_NODE_EXECUTABLE tools/validate-patch.mjs circuitpilot/cordis.patch.yml
-```
+package and every config key must exist in that package's `Config` schema.
 
 ## Layout
 
 ```
-circuitpilot/           the installed bundle (patch + package.json + index.js)
-dsh/agents/             role definitions copied into each hardware project
-dsh/skills/             project skills copied into each hardware project
+circuitpilot/           the installed bundle (patch + package.json + index.js + role-persona.js)
+.dsh/agents/            role definitions copied into each hardware project
+.dsh/skills/            project skills copied into each hardware project
+  kicad-db-llm/         BOM -> KiCad component database
+  kicad-lib-gate/       machine-checked KiCad library conformance gate
+  kicad-sch-analyzer/   schematic analysis
+  kicad-schematics-review/ schematic review checklists
+  lcsc-libs/            LCSC symbol/footprint/3D downloader
+  lcsc-parts/           LCSC part search
   schwrite/             netlist -> KiCad page, self-contained (run.py + src/), no installs
-schwrite/               the generator's upstream source: package, tests, docs, sync tool
-tools/validate-patch.mjs
+AGENTS.md               lead agent prompt copied into each hardware project
 ```

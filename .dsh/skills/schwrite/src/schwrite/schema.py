@@ -4,7 +4,7 @@ The point of this module: a part's field set is **computed and checked as data**
 single character is written, so a new part cannot silently lose a field or emit one in the
 wrong shape. Everything the emitter needs is a `Property`, and `PropertyTable.validate()`
 refuses a table that is missing a database column, duplicates a name, breaks the five-field
-prefix, or makes anything but Reference/Value visible.
+prefix, or makes a field visible outside the agreed visibility rules.
 
 What KiCad actually writes (measured against pages the user refreshed from the library):
 
@@ -12,7 +12,8 @@ What KiCad actually writes (measured against pages the user refreshed from the l
 * then every column the `.kicad_dbl` declares, in declaration order;
 * then whatever else the library symbol carries, at the library's own position;
 * finally the derived `ki_*` hints;
-* Reference and Value visible, everything else `(hide yes)`.
+* Reference and Value visible; a small set of database parameter values visible per
+  `parameters.visible_parameter_fields()`; everything else `(hide yes)`.
 
 `PropertyTable.build()` produces exactly that list; `validate()` proves it is complete.
 """
@@ -23,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Sequence
 
 from .config import GRID
+from .parameters import visible_parameter_fields
 
 Point = tuple[float, float]
 
@@ -35,7 +37,7 @@ STANDARD_FIELDS: tuple[str, ...] = (
     "Description",
 )
 
-#: The only two fields a placed part shows (user rule, 2026-11-26).
+#: The standard fields a placed part always shows.
 VISIBLE_FIELDS: tuple[str, ...] = ("Reference", "Value")
 
 #: Properties KiCad derives rather than copies from the row.
@@ -103,6 +105,8 @@ class PropertyTable:
         use_library_positions: bool = True,
         default_at: Point = (0.0, 0.0),
         include_derived: bool = True,
+        show_parameters: bool = False,
+        default_justify: str | None = None,
     ) -> "PropertyTable":
         """Assemble the table: standard five, database columns, library extras, `ki_*`.
 
@@ -110,6 +114,9 @@ class PropertyTable:
         symbol declares; `standard_values` overrides the five with row/derived values;
         `field_positions` relocates individual database columns (the page moves Reference and
         Value next to the graphic, the cache keeps the library's positions).
+        `show_parameters` makes the selected database parameter values visible (the placed
+        instance only, never the cached library copy); `default_justify` supplies the
+        justification when the library does not dictate one.
         """
         standard_values = dict(standard_values or {})
         standard_positions = dict(standard_positions or {})
@@ -119,16 +126,20 @@ class PropertyTable:
 
         items: list[Property] = []
         seen: set[str] = set()
+        visible = set(VISIBLE_FIELDS)
+        if show_parameters:
+            visible.update(visible_parameter_fields(part))
 
         for name in STANDARD_FIELDS:
             at = field_positions.get(name) or standard_positions.get(name) or default_at
+            library_justify = library_at.get(name, (None, None))[1]
             items.append(
                 Property(
                     name=name,
                     value=standard_values.get(name, library_value.get(name, "")),
                     at=at,
                     hide=name not in VISIBLE_FIELDS,
-                    justify=library_at.get(name, (None, None))[1],
+                    justify=library_justify or default_justify,
                 )
             )
             seen.add(name)
@@ -145,7 +156,15 @@ class PropertyTable:
             elif name in (part.fields or {}):
                 value = part.fields[name]
             place = field_positions.get(name, at if use_library_positions else default_at)
-            items.append(Property(name=name, value=value, at=place, hide=True, justify=justify))
+            items.append(
+                Property(
+                    name=name,
+                    value=value,
+                    at=place,
+                    hide=name not in visible,
+                    justify=justify or default_justify,
+                )
+            )
             seen.add(name)
 
         for name, value in (part.fields or {}).items():
@@ -154,14 +173,27 @@ class PropertyTable:
             at = library_at[name][0] if use_library_positions and name in library_at \
                 else default_at
             items.append(
-                Property(name=name, value=value, at=field_positions.get(name, at), hide=True)
+                Property(
+                    name=name,
+                    value=value,
+                    at=field_positions.get(name, at),
+                    hide=name not in visible,
+                    justify=default_justify,
+                )
             )
             seen.add(name)
 
         # `ki_fp_filters` comes last: KiCad writes the library's `ki_*` hints first, then
         # points this one at the row's footprint.
         if include_derived and part.footprint and "ki_fp_filters" not in seen:
-            items.append(Property(name="ki_fp_filters", value=part.footprint, hide=True))
+            items.append(
+                Property(
+                    name="ki_fp_filters",
+                    value=part.footprint,
+                    hide=True,
+                    justify=default_justify,
+                )
+            )
             seen.add("ki_fp_filters")
 
         return cls(tuple(items))
@@ -210,10 +242,11 @@ class PropertyTable:
         if missing:
             raise SchemaError(f"{part.ref}: field(s) {missing} missing from the table")
 
+        allowed_visible = set(VISIBLE_FIELDS) | set(visible_parameter_fields(part))
         for item in self.properties:
-            if not item.hide and item.name not in VISIBLE_FIELDS:
+            if not item.hide and item.name not in allowed_visible:
                 raise SchemaError(
-                    f"{part.ref}: {item.name!r} would be visible; only {VISIBLE_FIELDS} may be"
+                    f"{part.ref}: {item.name!r} would be visible; only {sorted(allowed_visible)} may be"
                 )
 
         if require_grid:

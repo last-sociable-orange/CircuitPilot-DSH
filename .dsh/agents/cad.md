@@ -56,12 +56,12 @@ Both verification commands need `kicad-cli` (KiCad 8 or newer). Discovery is aut
 | Input | From | Content |
 |---|---|---|
 | `Document/Netlist/<SS>.json` | designer | components as `ref` + `lcsc`/`mpn`, plus nets |
-| `kicad_lib/components_db_<os>.kicad_dbl` + `components.db` | lead (`kicad_db_llm`) | the only place symbols, footprints and values may come from |
+| `kicad_lib/components_db_<os>.kicad_dbl` + `components.db` | lead (`kicad-db-llm`) | the only place symbols, footprints and values may come from |
 | `kicad_lib/Symbol/…` | worker | the staged symbol libraries the database points at |
 
 **Place database parts only.** Every component must resolve to a row in the component
 database; `build` refuses anything else. You do not add parts to the database — that is the
-lead's job with `kicad_db_llm`. If a part is missing, stop and report the reference and the
+lead's job with `kicad-db-llm`. If a part is missing, stop and report the reference and the
 LCSC/MPN it names.
 
 If any input is missing, or a symbol the database names has no file, **stop and report**. Do

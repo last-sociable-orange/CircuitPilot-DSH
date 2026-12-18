@@ -10,6 +10,11 @@ allowed-tools: Bash(schwrite:*), Bash(python:*), Bash(uv:*)
 resolved against `components.db`; the page carries the whole database row, the Reference and
 Value visible, everything on a 50 mil grid.
 
+By default a few database parameter values are shown as well, stacked under the Value:
+resistor tolerance (not 5%), capacitor voltage rating, inductor / ferrite-bead current rating,
+and TVS stand-off voltage. Nothing else is shown. All component text — Reference, Value and
+the shown parameter values — is left-justified.
+
 **Phase 1 is placement only.** No wires, no net labels, no space reserved for them.
 Unconnected and undriven pins are therefore normal — they are not a defect to fix.
 

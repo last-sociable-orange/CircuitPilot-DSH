@@ -110,6 +110,10 @@ class ComponentDb:
             raise DbError(f"{self.dbl_path.name} declares no libraries")
         library = libraries[0]
         self.nickname = str(library.get("name") or "")
+        #: The nickname the page's `lib_id` carries — the *project's* `sym-lib-table`
+        #: nickname for this file, which is not necessarily the name the `.kicad_dbl`
+        #: gives itself. `cli` fills it in from the table; until then the internal name.
+        self.link_nickname = self.nickname
         self.table = str(library.get("table") or "")
         self.key_column = str(library.get("key") or "ID")
         self.symbol_column = str(library.get("symbols") or "KicadSymbolLibrary")
@@ -211,7 +215,7 @@ class ComponentDb:
             raise PartError(
                 ref,
                 f"{identifier!r} is not in the component database "
-                f"({self.dbl_path.name} / {self.db_path.name}); add it with the kicad_db_llm skill",
+                f"({self.dbl_path.name} / {self.db_path.name}); add it with the kicad-db-llm skill",
             )
         return row
 

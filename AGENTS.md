@@ -22,7 +22,7 @@ If no role could be read, the system prompt says so — stop and report instead 
    **designer** writes `Document/Netlist/<SS>.json` (components as `ref` + `lcsc`, plus nets)
    with the design document → **worker** downloads and stages the symbols
    (`kicad_lib/Symbol/Symbol/<TYPE>_<MPN>.kicad_sym`) and publishes `kicad_lib/manifest.json`
-   → **you (lead)** fill the component database with `kicad_db_llm`, because the cad agent may
+   → **you (lead)** fill the component database with `kicad-db-llm`, because the cad agent may
    only place parts that exist there → **cad** builds `Design/<SS>.kicad_sch`
    → **reviewer** reviews the built pages
 4. Collect results from sub-agents
@@ -126,6 +126,8 @@ These important items apply to sub-agents as well. Pass them to sub-agent when y
     (or `uv ... --cache-dir .uv-cache` where the command supports it). Keep lead and all sub-agents
     on the *same* cache so packages are downloaded once; never redirect it to a global or
     `%LOCALAPPDATA%` location.
+
+  - DO not leave `pytest-cache` temporary files in workspace. Generate them in `.wip`.
 - Do NOT overthink or over-investigate. Ignore contents under `.review/`, `.wip/`, `.trash/`, `.git`/ and `.history/`
 - **Show the user the sub-agent's complete output message — never summarize it.**
 - Use `ask_user_question` to collect information from the user. **ONLY YOU can do this**: a
@@ -166,9 +168,23 @@ These important items apply to sub-agents as well. Pass them to sub-agent when y
 - **You own the component database.** `kicad_lib/components_db_<os>.kicad_dbl` +
   `components.db` decide every symbol, footprint and value on a page, and the cad agent
   refuses parts that are not in it. When the worker has staged a part, or the BOM names
-  one that is not there yet, run the `kicad_db_llm` skill yourself (`check`, `plan`,
+  one that is not there yet, run the `kicad-db-llm` skill yourself (`check`, `plan`,
   `stage <part> --bundle WIP`, `apply <bom>`, `verify`) — no sub-agent may do it.
   Set `PYTHONIOENCODING=utf-8`; the storefront returns Chinese text on `zh_CN`.
+- **Library conformance is gated, not judged.** A staged part is accepted only when the
+  `kicad-lib-gate` skill passes on it — do not take "the worker checked it" as evidence:
+
+  ```pwsh
+  $py = ".venv\Scripts\python.exe"; $G = ".dsh/skills/kicad-lib-gate/scripts/kicad_lib_gate.py"
+  & $py $G check <stem>                    # exit 0 required, before you write the DB row
+  & $py $G check --mpn <MPN> --require-db  # after the row is written
+  ```
+
+  `check` is the gate; `tree --baseline kicad_lib/kicad_lib_gate.baseline.json` is the
+  survey for bulk edits. The gate encodes `worker.md`'s footprint/symbol rules
+  (`${REFERENCE}` on F.Fab at 1.27/0.254, no F.Fab polygons, pad layers, pad↔pin, name
+  match, manifest pins == symbol pins). Never edit the gate's `gate.json` severities to
+  make a failing part pass — fix the part, or say out loud which warning you are deferring.
 - Agent Teams is not composed in this preset: the `subagent*` tools above are your only delegation
   mechanism. Do not look for `spawn_teammate` or `team_task_*`.
 
@@ -177,7 +193,7 @@ These important items apply to sub-agents as well. Pass them to sub-agent when y
 - Platform: Windows. Use `pwsh` for shell work (Unix `bash` is not available).
 - Project root (`{{cwd}}`) layout:
   - `.dsh/agents/` — the sub-agent role definitions (worker, designer, reviewer, cad)
-  - `.dsh/skills/` — project skills (`schwrite`, `kicad_db_llm`, `lcsc-libs`, `lcsc-parts`,
+  - `.dsh/skills/` — project skills (`schwrite`, `kicad-db-llm`, `kicad-lib-gate`, `lcsc-libs`, `lcsc-parts`,
   `kicad-sch-analyzer`, `kicad-schematics-review`); `kicad-sch-build` is superseded by `schwrite`
   - `Design/` — KiCad project (.kicad_sch pages, sym-lib-table), `Document/` — design docs (with `.wip/` and `.review/`)
   - `Document/Netlist/` — one netlist JSON per subsystem, the input to the cad agent

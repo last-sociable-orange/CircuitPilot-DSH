@@ -15,6 +15,7 @@ import math
 from dataclasses import dataclass
 
 from .model import Cell, Part
+from .parameters import visible_parameter_fields
 
 GRID = 1.27            # 50 mil: KiCad's schematic grid, and the grid every library pin sits on
 
@@ -69,12 +70,16 @@ def cell_size(part: Part) -> CellSize:
     """Room one placed part needs: its symbol graphic plus its Reference/Value text.
 
     No space is reserved for wires or net labels — `schwrite` places parts only. The text
-    block sits to the right of the graphic, `TEXT_GAP` (100 mil) away, two rows tall.
+    block sits to the right of the graphic, `TEXT_GAP` (100 mil) away: Reference and Value
+    occupy two rows, and each shown database parameter value adds one row below them.
     `pin_nets` is accepted for call compatibility and ignored.
     """
     min_x, min_y, max_x, max_y = part.pin_box if part.pins else (0.0, 0.0, 0.0, 0.0)
-    text_width = max(len(part.ref), len(part.value)) * CHAR_WIDTH
+    shown = visible_parameter_fields(part)
+    shown_values = [str((part.fields or {}).get(name, "")) for name in shown]
+    text_width = max([len(part.ref), len(part.value), *(len(value) for value in shown_values)]) * CHAR_WIDTH
     half_block = TEXT_ROW / 2 + FIELD_TEXT / 2      # two rows, centred on the symbol
+    bottom = half_block + len(shown) * TEXT_ROW     # extra shown values stack below Value
 
     # every dimension is rounded up to a whole grid step, so a 500 mil gap between cells
     # stays exactly 500 mil after the anchors are snapped
@@ -82,7 +87,7 @@ def cell_size(part: Part) -> CellSize:
         left=_ceil(-min_x),
         right=_ceil(max_x + TEXT_GAP + text_width),
         top=_ceil(max(max_y, half_block)),
-        bottom=_ceil(max(-min_y, half_block)),
+        bottom=_ceil(max(-min_y, bottom)),
         horizontal_labels=True,                      # no labels are drawn any more
         band=0.0,
         text_width=text_width,
@@ -93,18 +98,26 @@ def _snap(value: float) -> float:
     return round(value / GRID) * GRID
 
 
-def field_slots(anchor: tuple[float, float], size: CellSize) -> dict[str, tuple[float, float]]:
-    """Reference and Value, immediately right of the graphic, 100 mil clear of it.
+def field_slots(
+    anchor: tuple[float, float],
+    size: CellSize,
+    extra_fields: tuple[str, ...] = (),
+) -> dict[str, tuple[float, float]]:
+    """Reference, Value and shown parameter values, right of the graphic, 100 mil clear.
 
-    Both are centred horizontally on their own text and stacked `TEXT_ROW` apart around the
-    symbol's vertical centre, then snapped to the 50 mil grid.
+    Reference and Value are stacked `TEXT_ROW` apart around the symbol's vertical centre;
+    each shown parameter value continues the same stack one row below. All are snapped to
+    the 50 mil grid.
     """
     x, y = anchor
     centre_x = _snap(x + size.right - size.text_width / 2)
-    return {
+    slots = {
         "Reference": (centre_x, _snap(y - TEXT_ROW / 2)),
         "Value": (centre_x, _snap(y + TEXT_ROW / 2)),
     }
+    for index, name in enumerate(extra_fields):
+        slots[name] = (centre_x, _snap(y + TEXT_ROW / 2 + (index + 1) * TEXT_ROW))
+    return slots
 
 
 def symbol_extent(part: Part) -> float:
@@ -206,7 +219,7 @@ def plan_layout(
             bottom=size.bottom,
             horizontal_labels=size.horizontal_labels,
             band=size.band,
-            field_slots=field_slots(anchor, size),
+            field_slots=field_slots(anchor, size, visible_parameter_fields(part)),
         )
 
     used_width = max(
